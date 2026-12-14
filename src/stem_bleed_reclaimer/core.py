@@ -128,6 +128,19 @@ class BleedCleaner:
         evidence: list[BleedRegion] = []
         for frame_index, start in enumerate(starts):
             end = min(frames, start + frame_size)
+            # Reuse each lane's window and FFT within this frame. Compute them
+            # only if at least one pair survives the owner-level gate.
+            features: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+            def feature(lane: str) -> tuple[np.ndarray, np.ndarray]:
+                cached = features.get(lane)
+                if cached is None:
+                    frame = mono[lane][start:end]
+                    padded = np.pad(frame, (0, frame_size - len(frame))) * window
+                    cached = (padded, np.abs(np.fft.rfft(padded)))
+                    features[lane] = cached
+                return cached
+
             for target in lanes:
                 target_rms = float(frame_rms[target][frame_index])
                 # A stem containing steady bleed can sit above its own statistical
@@ -135,9 +148,6 @@ class BleedCleaner:
                 # rather than target level alone, establishes local inactivity.
                 if target_rms <= absolute_silence * 0.25:
                     continue
-                target_frame = mono[target][start:end]
-                padded_target = np.pad(target_frame, (0, frame_size - len(target_frame))) * window
-                target_spectrum = np.abs(np.fft.rfft(padded_target))
                 best: BleedRegion | None = None
                 for owner in lanes:
                     if owner == target:
@@ -145,9 +155,9 @@ class BleedCleaner:
                     owner_rms = float(frame_rms[owner][frame_index])
                     if owner_rms < target_rms * self.config.minimum_owner_ratio:
                         continue
-                    owner_frame = mono[owner][start:end]
-                    padded_owner = np.pad(owner_frame, (0, frame_size - len(owner_frame))) * window
-                    spectral = _cosine(target_spectrum, np.abs(np.fft.rfft(padded_owner)))
+                    padded_target, target_spectrum = feature(target)
+                    padded_owner, owner_spectrum = feature(owner)
+                    spectral = _cosine(target_spectrum, owner_spectrum)
                     temporal = _signed_similarity(padded_target, padded_owner)
                     confidence = 0.58 * spectral + 0.42 * temporal
                     if confidence < self.config.minimum_confidence:
@@ -217,10 +227,15 @@ class BleedCleaner:
         return cleaned
 
     def process_folder(self, source: Path, destination: Path) -> CleanResult:
+        destination = Path(destination)
+        # Reject existing directories, symlinks, and source aliases before
+        # processing; reserve a genuinely new directory before writing.
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"Choose a new output folder: {destination}")
         stems, sample_rate = self.load_stem_folder(source)
         regions = self.analyze(stems, sample_rate)
         cleaned = self.clean(stems, sample_rate, regions)
-        destination.mkdir(parents=True, exist_ok=True)
+        destination.mkdir(parents=True, exist_ok=False)
         output_paths: dict[str, str] = {}
         for lane, audio in cleaned.items():
             path = destination / f"{lane}.wav"
